@@ -17,7 +17,7 @@ HARD_LINKS = True            # copies of published jars in the local Maven repo:
 REPORT_EXCLUDED = False      # a bundled library an <exclusion> on its path removes: False = not reported, as Maven leaves it out; True = reported anyway
 VERSION_FILES = {"META-INF/io.netty.versions.properties": "io.netty:netty-bom"}  # a version file a library leaves in jars -> its BOM; {} = off
 
-import collections, filecmp, hashlib, html.entities, os, re, shutil, subprocess, sys, tempfile, traceback, zipfile
+import collections, filecmp, hashlib, html.entities, os, re, shutil, struct, subprocess, sys, tempfile, traceback, zipfile
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 
@@ -36,6 +36,10 @@ POM_PROPERTIES = re.compile(r"META-INF/maven/[^/]+/[^/]+/pom\.properties")
 NOTICE = re.compile(r"META-INF/NOTICE[^/]*")
 NOTICE_LINE = re.compile(r"^[ \t]*-[ \t]+([\w.-]+):([\w.-]+):([\w.-]+)[ \t]*\r?$", re.M)  # - group:name:version
 VERSION_LINE = re.compile(r"^[\w.-]+\.version=([\w.-]+)[ \t]*\r?$", re.M)  # <module>.version=<version>
+DEPENDENCIES = "META-INF/DEPENDENCIES"  # Apache's build writes it into each jar: every dependency of the build
+DEPENDENCY_LINE = re.compile(r"^[ \t]*-[ \t].*[ \t]([\w.-]+):([\w.-]+):([\w.-]+):([\w.-]+)[ \t]*\r?$",
+                             re.M)  # - <name> (<url>) group:artifact:packaging:version
+KEPT_OUT = 1  # percent of a library's classes a jar may lack when its renamed classes call them by name (placed())
 BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "build.sbt"}
 CONFIG = os.path.join(".mvn", "maven.config")
 TREE_LINE = re.compile(r"((?:[| ]  )*[+\\]- |)(\(?[^\s:]+(?::\S+){3})")  # (prefix, g:a:type:...)
@@ -225,8 +229,8 @@ def analyze(jar, g, a, v, pom_path, repos, name=None, listed=False):
     """({g:a: version} of the libraries a jar bundles, {g:a: [g:a it depends on]}
     among them from their embedded POMs, [g:a] the jar's own original pom.xml
     declares). pom_path: the published POM, or None (only pom.properties count).
-    name: the jar's name in the log. listed: its NOTICE lists libraries
-    (notice_libraries()), which its relocated code is checked against later
+    name: the jar's name in the log. listed: it lists libraries (jar_list()),
+    which its relocated code is checked against later
     (Scan.check_relocated), so it isn't warned about here."""
     name, own = name or os.path.basename(jar), g + ":" + a
     bundled, own_deps = {}, []
@@ -316,18 +320,80 @@ def unexplained(jar, names, bundled_jars):
     return counts
 
 
-def identify(jar, own, bundled_jars, candidates):
+def folders_named(here):
+    """{name: [folders]} of HERE ({folder: class names}): each folder under
+    its whole path and each shorter one it ends with (a/b/c: a/b/c, b/c, c),
+    where a library's package is when the jar renamed it."""
+    named = collections.defaultdict(list)
+    for q in here:
+        parts = q.split("/")
+        for i in range(len(parts)):
+            named["/".join(parts[i:])].append(q)
+    return named
+
+
+def placed(jar, here, named, packages, flagged, exact):
+    """(the folders, [class files missing there]) where the class files of a
+    library (PACKAGES: class_packages() of its jar) are in JAR (HERE: its
+    class_packages(); NAMED: folders_named(HERE)), or None. Each package is a
+    folder named like it, with exactly its class names (EXACT) or all of
+    them; one of those folders is FLAGGED. A few may be missing, as when the
+    build that renamed the library kept classes out of the renaming, which
+    stay under their own names, outside the jar (Curator 2.x and 4.x keep
+    Guava's Function, Predicate and TypeToken, part of their own API): at
+    most KEPT_OUT percent of its classes, each package still there with
+    others, and the class files there calling each missing one by its exact
+    name (called_by_name())."""
+    folders, missing = set(), []
+    total = sum(len(classes) for classes in packages.values())
+    for p, classes in packages.items():
+        same = [q for q in named.get(p, ()) if (here[q] == classes if exact else classes <= here[q])]
+        if same:
+            folders.update(same)
+            continue
+        near = [q for q in named.get(p, ()) if (here[q] < classes if exact else here[q] & classes)]
+        if not near:
+            return None
+        q = min(near, key=lambda f: len(classes - here[f]))  # the folder that lacks the fewest
+        folders.add(q)
+        missing += [p + "/" + c for c in classes - here[q]]
+        if 100 * len(missing) > KEPT_OUT * total:
+            return None
+    if not folders & flagged or missing and not called_by_name(jar, folders, missing):
+        return None
+    return folders, sorted(missing)
+
+
+def called_by_name(jar, folders, classes):
+    """Whether the class files of JAR in FOLDERS name each of CLASSES (class
+    file paths) by its exact name: a class constant, or a type in a
+    descriptor or signature (L<name>; or L<name><). A longer name that
+    contains it doesn't count."""
+    wanted = {c[:-len(".class")].encode() for c in classes}
+    with zipfile.ZipFile(jar) as z:
+        for entry in z.namelist():
+            folder, _, name = entry.rpartition("/")
+            if folder in folders and name.endswith(".class"):
+                data = z.read(entry)
+                wanted = {w for w in wanted if b"\x01" + struct.pack(">H", len(w)) + w not in data
+                          and b"L" + w + b";" not in data and b"L" + w + b"<" not in data}
+                if not wanted:
+                    return True
+    return False
+
+
+def identify(jar, own, bundled_jars, candidates, kept_out=None):
     """([(g:a, v)], [[g:a:v, ...]]) of CANDIDATES ({(g:a, v): published jar}),
     other than JAR's own g:a OWN, whose code is in JAR without Maven metadata:
     each package of theirs is a folder there with exactly its class names, at
     least one of them relocated code that BUNDLED_JARS don't explain
     (unexplained()); so never another version with the class names of one
-    reported already. Candidates that match the same folder tie: nothing tells
-    which it is, so none of them is in the first list; each group is in the second."""
+    reported already. A few may be missing (placed()); KEPT_OUT, a dict, then
+    gets ([those class files], its class count). Candidates that match the
+    same folder tie: nothing tells which it is, so none of them is in the
+    first list; each group is in the second."""
     here = class_packages(jar)
-    folders_with = collections.defaultdict(list)  # a folder's class names -> the folders that have exactly them
-    for q, classes in here.items():
-        folders_with[frozenset(classes)].append(q)
+    named = folders_named(here)
     flagged = {q for q in here if RELOCATED.match(q + "/")} - explained(jar, bundled_jars)
     matches = {}  # (g:a, v) -> the folders its packages are
     for (ga, v), path in sorted(candidates.items()):
@@ -337,15 +403,11 @@ def identify(jar, own, bundled_jars, candidates):
             packages = class_packages(path)
         except (zipfile.BadZipFile, OSError):
             continue
-        folders = set()
-        for p, classes in packages.items():
-            same = [q for q in folders_with.get(frozenset(classes), []) if q == p or q.endswith("/" + p)]
-            if not same:
-                break
-            folders.update(same)
-        else:
-            if folders & flagged:
-                matches[(ga, v)] = folders
+        place = placed(jar, here, named, packages, flagged, exact=True)
+        if place:
+            matches[(ga, v)] = place[0]
+            if place[1] and kept_out is not None:
+                kept_out[(ga, v)] = (place[1], sum(len(classes) for classes in packages.values()))
     found, ties = [], []
     for c, folders in matches.items():
         rivals = sorted(r for r, f in matches.items() if f & folders)
@@ -370,15 +432,34 @@ def notice_libraries(jar):
     return sorted((ga, vs.pop()) for ga, vs in versions.items() if len(vs) == 1)
 
 
+def build_dependencies(jar):
+    """[(g:a, v)] that a jar's META-INF/DEPENDENCIES names, the file Apache's
+    build writes into each jar: one "- <name> (<url>)
+    group:artifact:packaging:version" line per dependency of the build,
+    bundled or not (curator-client 2.12.0's names Guava 16.0.1, which it
+    bundles, and SLF4J, which it doesn't). Not a POM-only one (no class
+    files), nor one named in two versions; a classifier's line doesn't match."""
+    versions = collections.defaultdict(set)
+    with zipfile.ZipFile(jar) as z:
+        if DEPENDENCIES in z.namelist():
+            for g, a, packaging, v in DEPENDENCY_LINE.findall(z.read(DEPENDENCIES).decode("utf-8", "replace")):
+                if packaging != "pom":
+                    versions[g + ":" + a].add(v)
+    return sorted((ga, vs.pop()) for ga, vs in versions.items() if len(vs) == 1)
+
+
 def jar_list(jar):
-    """(the libraries a jar lists as bundled, or else (a file of VERSION_FILES
-    in it, the g:a:v of the BOM that lists them)): its NOTICE's
-    (notice_libraries()), or else its library's BOM at the version that file
+    """(the libraries a jar lists, or else (a file of VERSION_FILES in it, the
+    g:a:v of the BOM that lists them)): its NOTICE's (notice_libraries()),
+    what it bundles; or else its library's BOM at the version that file
     names. A library writes such a file into each of its jars, one
     "<module>.version=" line, and a jar that bundles several keeps one, so it
     names the version, not the modules: Netty's io.netty.versions.properties,
     4.1.79.Final in grpc-netty-shaded 1.53.0. No BOM for a file that names two
-    versions: class names don't tell which module is which."""
+    versions: class names don't tell which module is which. Or else, with
+    (DEPENDENCIES, None), its build's dependencies (build_dependencies()),
+    bundled or not, so they're checked like the jar's own pom.xml's
+    (identify(), not identify_listed())."""
     listed = notice_libraries(jar)
     if listed:
         return listed, None
@@ -389,19 +470,22 @@ def jar_list(jar):
                 versions = set(VERSION_LINE.findall(z.read(path).decode("utf-8", "replace")))
                 if len(versions) == 1:
                     return [], (path, "%s:%s" % (bom, versions.pop()))
-    return [], None
+    listed = build_dependencies(jar)
+    return (listed, (DEPENDENCIES, None)) if listed else ([], None)
 
 
-def identify_listed(jar, own, bundled_jars, candidates):
+def identify_listed(jar, own, bundled_jars, candidates, kept_out=None):
     """[(g:a, v)] of CANDIDATES ({(g:a, v): published jar}), libraries JAR
-    lists (jar_list()), other than its own g:a OWN, whose code
-    is in JAR: every class file of theirs, in a folder named like its package,
-    at least one of them relocated code that BUNDLED_JARS don't explain. Unlike
-    identify(), the folder may hold more: two libraries can share a package
-    (netty-codec and netty-codec-xml in flink-shaded-netty), and the list,
-    from the build that made the jar, has one version per library, so none
-    competes for that code."""
+    lists in a NOTICE or a version file (jar_list()), other than its own g:a
+    OWN, whose code is in JAR: every class file of theirs, in a folder named
+    like its package, at least one of them relocated code that BUNDLED_JARS
+    don't explain. Unlike identify(), the folder may hold more: two libraries
+    can share a package (netty-codec and netty-codec-xml in
+    flink-shaded-netty), and the list, from the build that made the jar, has
+    one version per library, so none competes for that code. A few may be
+    missing, as with identify(), with KEPT_OUT."""
     here = class_packages(jar)
+    named = folders_named(here)
     flagged = {q for q in here if RELOCATED.match(q + "/")} - explained(jar, bundled_jars)
     found = []
     for (ga, v), path in sorted(candidates.items()):
@@ -411,15 +495,11 @@ def identify_listed(jar, own, bundled_jars, candidates):
             packages = class_packages(path)
         except (zipfile.BadZipFile, OSError):
             continue
-        folders = set()
-        for p, classes in packages.items():
-            holding = {q for q, there in here.items() if (q == p or q.endswith("/" + p)) and classes <= there}
-            if not holding:
-                break
-            folders |= holding
-        else:
-            if folders & flagged:
-                found.append((ga, v))
+        place = placed(jar, here, named, packages, flagged, exact=False)
+        if place:
+            found.append((ga, v))
+            if place[1] and kept_out is not None:
+                kept_out[(ga, v)] = (place[1], sum(len(classes) for classes in packages.values()))
     return found
 
 
@@ -895,19 +975,22 @@ class Scan:
         return self.analysis[key]
 
     def check_relocated(self, items):
-        """The relocated code in jars that bundle libraries, or list them in a
-        NOTICE (ITEMS: (analysis key, jar, name)), that none of their published
+        """The relocated code in jars that bundle libraries, or list some
+        (jar_list(); ITEMS: (analysis key, jar, name)), that none of their published
         jars explains, such as a second version of one of them, whose
         pom.properties had the same path. Libraries whose class files it is are
         identified: first those the jar's own pom.xml names, at the versions it
         was built with; then those it lists (jar_list(): its NOTICE, or the
         BOM of the version a file of VERSION_FILES names), whose class files
-        are all there (identify_listed()), their jars downloaded in one Maven
-        run; then, for what's left, those the POMs of the libraries found
-        name, in any version Maven considers (a library nested in one of them
-        isn't in the jar's own tree). A jar that bundles no library with
-        metadata has only its own list. Versions whose class files tie are settled by the jar's
-        published POM (settle_tie()). The rest is warned about. Once per key."""
+        are all there (identify_listed()), or, with neither, those its
+        META-INF/DEPENDENCIES names, as the own pom.xml's are checked
+        (identify()), their jars downloaded in one Maven run; then, for
+        what's left, those the POMs of the libraries found name, in any
+        version Maven considers (a library nested in one of them isn't in the
+        jar's own tree). A jar that bundles no library with metadata has only
+        its own list. Versions whose class files tie are settled by the jar's
+        published POM (settle_tie()). A match without a few of its classes
+        (placed()) says which. The rest is warned about. Once per key."""
         todo = []
         for key, jar, name in items:
             if key not in self.unexplained:
@@ -921,13 +1004,14 @@ class Scan:
                 todo.append((key, jar, name, names, libs))
         for key, *_ in todo:
             source = self.listed.get(key, ([], None))[1]
-            if source and self.unexplained[key]:
+            if source and source[1] and self.unexplained[key]:  # a version file: its BOM's modules
                 self.listed[key] = (self.bom_libraries(source[1]), source)
         self.download(sorted({c for key, *_ in todo if self.unexplained[key]
                               for c in self.listed.get(key, ([], None))[0]}))
         shared = None  # candidates(), listed once
         for key, jar, name, names, libs in todo:
-            found, ties, known, settled, noticed = [], [], list(libs), {}, set()
+            found, ties, known, settled, noticed, kept = [], [], list(libs), {}, set(), {}
+            listed_by = self.listed.get(key, ([], None))[1]  # None: a NOTICE
             for source in ("own", "notice", "found") if libs else ("notice",):
                 if not self.unexplained[key]:
                     break
@@ -940,11 +1024,13 @@ class Scan:
                     shared = self.candidates() if shared is None else shared
                     candidates = shared
                 if candidates:
+                    own = ":".join(key.split(":")[:2])
+                    if source == "notice" and listed_by != (DEPENDENCIES, None):
+                        more, tied = identify_listed(jar, own, known, candidates, kept), []
+                    else:  # every dependency of the build, bundled or not: as the jar's own pom.xml's
+                        more, tied = identify(jar, own, known, candidates, kept)
                     if source == "notice":
-                        more, tied = identify_listed(jar, ":".join(key.split(":")[:2]), known, candidates), []
                         noticed.update(more)
-                    else:
-                        more, tied = identify(jar, ":".join(key.split(":")[:2]), known, candidates)
                     for group in tied:
                         pick = settle_tie(group, self.published_pom(key))
                         if pick:
@@ -960,13 +1046,20 @@ class Scan:
                     log("Shaded in %s: %s:%s (by its class files, which %s match too; the jar's published POM sets %s)"
                         % (name, ga, v, ", ".join(o + "'s" for o in settled[(ga, v)]), v))
                 elif (ga, v) in noticed:
-                    source = self.listed[key][1]
                     log("Shaded in %s: %s:%s (by its class files; %s)" % (name, ga, v, (
+                        "the jar's NOTICE lists it" if listed_by is None else
+                        "the jar's META-INF/DEPENDENCIES lists it" if listed_by == (DEPENDENCIES, None) else
                         "the jar's %s names version %s, and the BOM %s lists it"
-                        % (source[0], source[1].rsplit(":", 1)[1], source[1])
-                        if source else "the jar's NOTICE lists it")))
+                        % (listed_by[0], listed_by[1].rsplit(":", 1)[1], listed_by[1]))))
                 else:
                     log("Shaded in %s: %s:%s (by its class files: it has no Maven metadata there)" % (name, ga, v))
+                if (ga, v) in kept:
+                    missing, total = kept[(ga, v)]
+                    log("In %s, %s:%s matches without %d of its %d classes, "
+                        "which its renamed classes call by their original names, "
+                        "as a build that keeps classes out of the renaming does: %s"
+                        % (name, ga, v, len(missing), total,
+                           ", ".join(m[:-len(".class")].replace("/", ".") for m in missing)))
             for group in ties:
                 if not any("%s:%s" % c in group for c in found):  # else the second listing told which
                     log("WARNING: %s holds one of %s, by its class files, which don't tell which; not reported"
