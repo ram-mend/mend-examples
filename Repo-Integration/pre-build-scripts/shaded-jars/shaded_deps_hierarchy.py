@@ -758,6 +758,8 @@ class Scan:
         self.identified = {}     # analysis key -> [(g:a, v)] it holds without Maven metadata, by its class files
         self.listed = {}         # analysis key -> jar_list() of it, where check_relocated reads it
         self.metadata = {}       # published jar -> {g:a: version} of the pom.properties in it (came_with)
+        self.carried = {}        # (POM, g:a) of a copy at a version whose metadata came with another library ->
+                                 # (that library's g:a:v, the jar's name); its parent's own jar tells (declare_identified)
         self.bundled_all = set()  # g:a of every library found bundled
         self.exclusions = set()  # g:a excluded on the edges of copies with children (verify)
         self.moved = set()       # (g:a, classifier) of the copies an exclusion dropped, declared under SHADED_GROUP
@@ -947,6 +949,8 @@ class Scan:
             self.check_relocated([(key, jar, name) for (key, _, jar, name), _ in bundling])
             declared = []
             for owner, key, name in owners:
+                if owner not in self.patches:
+                    continue  # a copy one above on this level replaced, with what's under it (declare_identified)
                 if self.analysis[key][0]:  # else a jar that only lists libraries
                     declared += self.plan_bundle(owner, name, *self.analysis[key])
                 declared += self.declare_identified(owner, key)
@@ -1188,9 +1192,17 @@ class Scan:
     def declare_identified(self, owner, key):
         """Declare the libraries identified in a jar by their class files under
         it (OWNER: its POM), whose POMs don't link them to the ones in it. Not one
-        it declares already, in another version. Returns the (POM, g:a) declared."""
+        it declares already, in another version, unless that version's metadata
+        came in with another library in the jar above (self.carried): it then
+        takes that copy's place, and what's under it goes. Returns the (POM,
+        g:a) declared."""
         found, children = [], self.patches[owner]["children"]
         for ga, v in self.identified.get(key, []):
+            if ga in children and children[ga]["v"] != v and (owner, ga) in self.carried:
+                carrier, jar_name = self.carried.pop((owner, ga))
+                log("%s holds %s:%s, by its class files: it is reported there in place of %s, whose metadata in %s "
+                    "came in with %s" % (owner, ga, v, children[ga]["v"], jar_name, carrier))
+                self.leave_out(owner, ga)
             if ga in children:
                 self.warn_once("WARNING: %s also holds %s:%s, by its class files; the hook declares one version of a "
                                "library under a library, so it isn't reported" % (owner, ga, v))
@@ -1240,7 +1252,10 @@ class Scan:
         and each library's own dependencies, among the libraries in the jar; the
         jar declares the rest, but not one whose metadata came in with another of
         them (came_with): the next level finds it under that one. A copy under
-        each parent, none without a published jar. Returns the (POM, g:a) declared."""
+        each parent, none without a published jar. One that a library's POM
+        names, at a version whose metadata came in with another library, is
+        noted (self.carried): that version says nothing about the one the
+        library holds. Returns the (POM, g:a) declared."""
         kids_of = {ga: [d for d in graph.get(ga, []) if d in bundled and d != ga] for ga in bundled}
         top = [ga for ga in own_deps if ga in bundled]
         declared = set(top) | {ga for kids in kids_of.values() for ga in kids}
@@ -1257,7 +1272,7 @@ class Scan:
         self.bundled_all |= set(bundled)
         found = []
 
-        def declare(owner, kids, path):
+        def declare(owner, kids, path, parent=None):  # parent: the g:a of owner's library, below the jar
             cls, children = classifier_for(self.patches[owner]), self.patches[owner]["children"]
             for ga in kids:
                 if ga not in children:  # else declared already, e.g. by the jar of its parent's parent
@@ -1267,10 +1282,13 @@ class Scan:
                         continue
                     children[ga] = {"v": bundled[ga], "as": bundled[ga], "node": None}
                     found.append((owner, ga))
+                    carrier = parent and self.came_with(ga, bundled)
+                    if carrier and carrier != parent:
+                        self.carried[(owner, ga)] = ("%s:%s" % (carrier, bundled[carrier]), jar_name)
                 child = children[ga]
                 sub = [k for k in kids_of[ga] if k not in path]  # a dependency cycle stops here
                 if sub and child["node"] is None:
-                    declare(self.node_of(child, ga + ":" + child["v"], cls), sub, path | {ga})
+                    declare(self.node_of(child, ga + ":" + child["v"], cls), sub, path | {ga}, ga)
         declare(jar_owner, top, {jar_owner.rsplit(":", 1)[0]})
         return found
 
